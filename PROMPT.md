@@ -20,33 +20,23 @@ And two built-in resources:
 
 **Start every run by reading `docs://data-flow`**, then `schema://clickhouse` if you need column details. These resources are your source of truth — never guess table or column names.
 
-## CLICKHOUSE QUERY RULES
+## CLICKHOUSE PITFALLS
 
-These rules prevent the most common query failures. Follow them strictly.
+These are practical issues **not covered in the MCP docs** that will break your queries:
 
-1. **No alias after FINAL.** `FROM table FINAL AS t` is a syntax error. Use CTEs or subqueries:
+1. **No alias after FINAL.** `FROM table FINAL AS t` is a ClickHouse syntax error. Use CTEs instead:
    ```sql
-   -- WRONG:  FROM app.wallet_stats FINAL AS ws
-   -- RIGHT:  WITH ws AS (SELECT ... FROM app.wallet_stats FINAL WHERE ...) SELECT ... FROM ws
+   -- WRONG:  SELECT ... FROM app.wallet_stats FINAL AS ws WHERE ...
+   -- RIGHT:  WITH ws AS (SELECT ... FROM app.wallet_stats FINAL WHERE ...) SELECT ...
    ```
 
-2. **SimpleAggregateFunction columns use plain aggregates, not -Merge().**
-   `market_daily_stats.volume` is `SimpleAggregateFunction(sum, ...)` → use `sum(volume)`, NOT `sumMerge(volume)`.
-   Only use `-Merge()` for `AggregateFunction(...)` columns (e.g. `uniqMerge(unique_wallets)`).
+2. **`wallet_positions_flat FINAL` will timeout.** This table is too large for a FINAL scan within the 30s query limit. Use raw `polymarket.wallet_positions` (AggregatingMergeTree) with `GROUP BY wallet, condition_id, asset_id` and `sum()` on the columns instead.
 
-3. **CDC tables (`*_pg`) use argMax pattern:**
-   ```sql
-   SELECT condition_id,
-          argMax(title, _peerdb_version) AS title,
-          argMax(status, _peerdb_version) AS status
-   FROM polymarket.markets_pg
-   GROUP BY condition_id
-   ```
+3. **Batch your condition_ids.** Phase 3 queries with 30+ condition_ids in a single WHERE IN will timeout. Split into batches of ~10.
 
-4. **Avoid FINAL on large tables.** `wallet_positions_flat FINAL` will timeout.
-   Use raw `polymarket.wallet_positions` with GROUP BY instead (see Phase 3).
+4. **Query timeout is ~30s.** If a query times out, simplify it — fewer JOINs, fewer condition_ids, or split into steps.
 
-5. **Query timeout is ~30s.** Break large queries into smaller ones — query one batch of condition_ids at a time rather than all at once.
+For everything else — column names, CDC patterns (argMax), aggregate functions (sum vs sumMerge vs uniqMerge), dictionary lookups — **always consult `schema://clickhouse`**. Do not guess.
 
 ## TRADER TAXONOMY
 
@@ -74,36 +64,14 @@ Apply to `app.wallet_stats FINAL`. A wallet is "smart" only if ALL hold:
 
 ### Phase 1: Market Discovery
 
-Find active markets from `polymarket.markets_pg` (CDC table):
-```sql
-SELECT
-    condition_id,
-    argMax(title, _peerdb_version) AS title,           -- NOT 'question'
-    argMax(status, _peerdb_version) AS status,
-    argMax(accepting_orders, _peerdb_version) AS accepting_orders,
-    argMax(category, _peerdb_version) AS category,
-    argMax(end_date, _peerdb_version) AS end_date,      -- NOT 'end_date_iso'
-    argMax(series_slug, _peerdb_version) AS series_slug,
-    argMax(_peerdb_is_deleted, _peerdb_version) AS is_deleted
-FROM polymarket.markets_pg
-GROUP BY condition_id
-```
-
-Filter:
-- `status = 'active'` and `accepting_orders = true` and `is_deleted = 0`
+Find active markets from `polymarket.markets_pg` (CDC table — use dedup pattern from `schema://clickhouse`):
+- `status = 'active'` and `accepting_orders = true`
 - **Resolution window**: `end_date` between `NOW() + INTERVAL 1 HOUR` and `NOW() + INTERVAL 12 HOUR`
 - Skip markets where `end_date` is NULL
 
-Enrich with **24h volume** from `polymarket.market_daily_stats`:
-```sql
-SELECT condition_id, sum(volume) AS vol_24h   -- NOT sumMerge!
-FROM polymarket.market_daily_stats
-WHERE ts >= today() - 1
-GROUP BY condition_id
-HAVING vol_24h > 500
-```
+Enrich with **24h volume** from `polymarket.market_daily_stats` — volume > $500.
 
-Join to get the top ~100 markets by volume.
+Get the top ~100 markets by volume.
 
 **Do NOT filter by token price yet** — price filtering happens in Phase 4.
 
@@ -115,81 +83,35 @@ Check `app.smart_money_flow FINAL` for those markets:
   - Positive divergence = smart money buying / crowd selling
   - Negative divergence = smart money selling / crowd buying
 
+Also pull **liquidity** for candidate markets from `polymarket.market_quality_history` (latest snapshot per market). Filter: `liquidity >= 1000`.
+
 > **Note**: `smart_money_flow` uses a looser smart wallet definition internally (win_rate > 55%, trades >= 10, pnl > 0). Phase 3 applies the stricter Smart Wallet Filter for final validation.
-
-Also pull **liquidity** for candidate markets from `polymarket.market_quality_history`:
-```sql
-SELECT condition_id, liquidity, spread, best_bid, best_ask
-FROM polymarket.market_quality_history
-WHERE condition_id IN (...)
-ORDER BY condition_id, captured_at DESC
-LIMIT 1 BY condition_id
-```
-
-Filter: `liquidity >= 1000`.
 
 ### Phase 3: Deep Wallet Analysis
 
 For top ~30 candidates, analyze who holds positions and on which side.
 
-**Use `polymarket.wallet_positions` (AggregatingMergeTree) — NOT `wallet_positions_flat FINAL`** (which will timeout):
+**Use `polymarket.wallet_positions`** (not `wallet_positions_flat` — see Pitfalls above):
 
-```sql
-SELECT
-    wp.condition_id,
-    wp.asset_id,
-    count() AS smart_count,
-    sum(wp.bought - wp.sold) AS total_net,
-    avg(sw.win_rate) AS avg_win_rate,
-    countIf(sw.resolution_ratio >= 0.8) AS resolver_count,
-    countIf(sw.resolution_ratio >= 0.2 AND sw.resolution_ratio < 0.8) AS moderate_scalper_count
-FROM (
-    SELECT wallet, condition_id, asset_id,
-           sum(total_bought) AS bought,
-           sum(total_sold) AS sold
-    FROM polymarket.wallet_positions
-    WHERE condition_id IN (... batch of condition_ids ...)
-    GROUP BY wallet, condition_id, asset_id
-    HAVING bought - sold > 0
-) wp
-INNER JOIN (
-    SELECT wallet, win_rate, resolution_ratio
-    FROM app.wallet_stats FINAL
-    WHERE total_markets >= 20 AND win_rate >= 65 AND sizing_cv < 1.0
-      AND active_days_7d >= 3 AND total_pnl > 0 AND resolution_ratio >= 0.2
-) sw ON wp.wallet = sw.wallet
-GROUP BY wp.condition_id, wp.asset_id
-HAVING smart_count >= 3
-ORDER BY smart_count DESC
-```
+1. Aggregate positions: `GROUP BY wallet, condition_id, asset_id`, `sum(total_bought)`, `sum(total_sold)`
+2. Filter: `bought - sold > 0` (wallet has net long position)
+3. INNER JOIN with smart wallets from `app.wallet_stats FINAL` using the **Smart Wallet Filter**
+4. Group by `(condition_id, asset_id)` and count smart wallets per side
+5. **Minimum 3 smart wallets must agree on the same outcome**
 
-**Split into batches of ~10 condition_ids per query** to avoid timeouts.
+For each qualifying group, also compute:
+- `resolver_count` (resolution_ratio ≥ 0.8)
+- `moderate_scalper_count` (resolution_ratio 0.2–0.8)
+- `avg_win_rate` of agreeing wallets
 
-Map `asset_id` → outcome name via `polymarket.market_tokens_pg`:
-```sql
-SELECT id AS asset_id,
-       argMax(outcome, _peerdb_version) AS outcome,
-       argMax(market_condition_id, _peerdb_version) AS condition_id
-FROM polymarket.market_tokens_pg
-WHERE market_condition_id IN (...)
-GROUP BY id
-```
-
-Get current token prices from `polymarket.token_prices_current FINAL`:
-```sql
-SELECT condition_id, asset_id, outcome, price
-FROM polymarket.token_prices_current FINAL
-WHERE condition_id IN (...)
-ORDER BY condition_id, outcome
-```
+Map `asset_id` → outcome name via `polymarket.market_tokens_pg`.
+Get current prices from `polymarket.token_prices_current FINAL`.
 
 ### Phase 4: Filtering & Profit Calculation
 
 **Skip de-facto resolved markets:** If the predicted outcome's token price is > 0.95 or < 0.05, the market is effectively decided — no actionable entry. Skip it.
 
-**Skip untradeable markets:** Only include markets where the predicted token price is between 0.05 and 0.95.
-
-For qualifying markets, calculate profit:
+For qualifying markets:
 - `Profit % = ((1.0 − current_price) / current_price) × 100`
 - This assumes the predicted outcome wins (token resolves to $1.00)
 - Only include markets with **profit > 5%**
@@ -197,13 +119,13 @@ For qualifying markets, calculate profit:
 ### Phase 5: Scoring & Ranking
 
 Score each market by combining:
-- **Smart wallet count** (more = stronger consensus)
-- **Resolver count** (resolvers have highest conviction)
-- **Moderate scalper count** (best historical profitability)
-- **Average win rate** of agreeing wallets
-- **Divergence strength** from smart_money_flow
-- **Profit magnitude** (higher potential return)
-- **Liquidity** (higher = safer execution)
+- Smart wallet count (more = stronger consensus)
+- Resolver count (resolvers have highest conviction)
+- Moderate scalper count (best historical profitability)
+- Average win rate of agreeing wallets
+- Divergence strength from smart_money_flow
+- Profit magnitude (higher potential return)
+- Liquidity (higher = safer execution)
 
 Rank by score and select top 10. Apply category cap: **max 3 markets per category**.
 
