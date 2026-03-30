@@ -14,7 +14,7 @@ If fewer than 10 qualify, report what you found with a note explaining why. **Ne
 
 ## TOOLS
 
-You have access to the **Market Nova** MCP server with:
+You have access to the MCP server with:
 - `query_clickhouse` — execute read-only SQL queries (max 500 rows)
 - `list_clickhouse_tables` — discover tables with row counts and structure
 
