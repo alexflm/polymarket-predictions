@@ -88,6 +88,13 @@ Smart money prediction tracker for Polymarket. Each file in `predictions/` conta
 
 ---
 
+## Data
+
+Full Polymarket snapshot (markets, events, orderbooks, trades, etc.) is publicly available on Cloudflare R2:
+**https://pub-234bf339b6c042549cbc1dd77260e994.r2.dev**
+
+---
+
 ## Strategy Notes
 
 - Strategies used: **A** (calibration edge), **B** (resolver conviction), **C** (smart money scalp)
